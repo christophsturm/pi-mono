@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { discoverAndLoadExtensions } from "../src/core/extensions/loader.js";
 import { ExtensionRunner } from "../src/core/extensions/runner.js";
+import { wrapRegisteredTool } from "../src/core/extensions/wrapper.js";
 import { DEFAULT_KEYBINDINGS, type KeyId } from "../src/core/keybindings.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { SessionManager } from "../src/core/session-manager.js";
@@ -233,6 +234,91 @@ describe("ExtensionRunner", () => {
 
 			expect(tools.length).toBe(2);
 			expect(tools.map((t) => t.definition.name).sort()).toEqual(["tool_a", "tool_b"]);
+		});
+
+		it("recovers from legacy execute signature at call time", async () => {
+			const extCode = `
+				import { Type } from "@sinclair/typebox";
+
+				export default function(pi) {
+					pi.registerTool({
+						name: "legacy_tool",
+						label: "legacy_tool",
+						description: "Legacy signature tool",
+						parameters: Type.Object({}),
+						async execute(_toolCallId, _params, onUpdate, _ctx, _signal) {
+							onUpdate?.({
+								content: [{ type: "text", text: "partial" }],
+							});
+							return {
+								content: [{ type: "text", text: "ok" }],
+							};
+						},
+					});
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "legacy-tool.ts"), extCode);
+
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			expect(result.errors).toHaveLength(0);
+
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			const registered = runner.getAllRegisteredTools().find((tool) => tool.definition.name === "legacy_tool");
+			expect(registered).toBeDefined();
+
+			const wrapped = wrapRegisteredTool(registered!, runner);
+			const updates: unknown[] = [];
+			const onUpdate = (update: unknown) => {
+				updates.push(update);
+			};
+			const signal = new AbortController().signal;
+
+			const toolResult = await wrapped.execute("call-1", {}, signal, onUpdate);
+
+			expect(toolResult.content).toEqual([{ type: "text", text: "ok" }]);
+			expect(updates).toEqual([{ content: [{ type: "text", text: "partial" }] }]);
+		});
+
+		it("throws a useful error if legacy retry also fails", async () => {
+			const extCode = `
+				import { Type } from "@sinclair/typebox";
+
+				export default function(pi) {
+					pi.registerTool({
+						name: "legacy_fails",
+						label: "legacy_fails",
+						description: "Legacy signature tool that fails",
+						parameters: Type.Object({}),
+						async execute(_toolCallId, _params, onUpdate, _ctx, _signal) {
+							onUpdate?.({
+								content: [{ type: "text", text: "partial" }],
+							});
+							throw new Error("legacy execution failed");
+						},
+					});
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "legacy-fails.ts"), extCode);
+
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			expect(result.errors).toHaveLength(0);
+
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			const registered = runner.getAllRegisteredTools().find((tool) => tool.definition.name === "legacy_fails");
+			expect(registered).toBeDefined();
+
+			const wrapped = wrapRegisteredTool(registered!, runner);
+
+			try {
+				await wrapped.execute("call-2", {}, new AbortController().signal, () => {
+					// no-op
+				});
+				expect.unreachable("Expected legacy fallback error");
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				expect(message).toContain("appears to use the legacy execute signature");
+				expect(message).toContain("legacy execution failed");
+			}
 		});
 	});
 

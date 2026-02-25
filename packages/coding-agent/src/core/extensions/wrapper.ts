@@ -6,6 +6,50 @@ import type { AgentTool, AgentToolUpdateCallback } from "@mariozechner/pi-agent-
 import type { ExtensionRunner } from "./runner.js";
 import type { RegisteredTool, ToolCallEventResult } from "./types.js";
 
+const legacySignatureWarningKeys = new Set<string>();
+const LEGACY_SIGNATURE_ERROR_PATTERNS: RegExp[] = [
+	/onupdate is not a function/i,
+	/signal\.(add|remove)eventlistener is not a function/i,
+	/expected signal .*instance of abortsignal/i,
+	/value of "this" must be of type abortsignal/i,
+];
+
+type LegacyToolExecute = (
+	toolCallId: string,
+	params: unknown,
+	onUpdate: AgentToolUpdateCallback<unknown> | undefined,
+	ctx: ReturnType<ExtensionRunner["createContext"]>,
+	signal: AbortSignal | undefined,
+) => Promise<unknown>;
+
+function isLegacySignatureError(error: unknown): error is Error {
+	if (!(error instanceof Error)) {
+		return false;
+	}
+	return LEGACY_SIGNATURE_ERROR_PATTERNS.some((pattern) => pattern.test(error.message));
+}
+
+function warnLegacySignatureOnce(registeredTool: RegisteredTool, error: Error): void {
+	const key = `${registeredTool.extensionPath}:${registeredTool.definition.name}`;
+	if (legacySignatureWarningKeys.has(key)) {
+		return;
+	}
+	legacySignatureWarningKeys.add(key);
+	console.warn(
+		`Extension tool "${registeredTool.definition.name}" from ${registeredTool.extensionPath} uses legacy execute signature ` +
+			`(toolCallId, params, onUpdate, ctx, signal). Recovered by retrying with legacy argument order after ` +
+			`"${error.message}". Please update to execute(toolCallId, params, signal, onUpdate, ctx).`,
+	);
+}
+
+function buildLegacyRecoveryFailureError(registeredTool: RegisteredTool, legacyError: unknown): Error {
+	const detail = legacyError instanceof Error ? legacyError.message : String(legacyError);
+	return new Error(
+		`Extension tool "${registeredTool.definition.name}" from ${registeredTool.extensionPath} appears to use the ` +
+			`legacy execute signature. Pi retried with legacy argument order, but execution still failed: ${detail}`,
+	);
+}
+
 /**
  * Wrap a RegisteredTool into an AgentTool.
  * Uses the runner's createContext() for consistent context across tools and event handlers.
@@ -17,8 +61,32 @@ export function wrapRegisteredTool(registeredTool: RegisteredTool, runner: Exten
 		label: definition.label,
 		description: definition.description,
 		parameters: definition.parameters,
-		execute: (toolCallId, params, signal, onUpdate) =>
-			definition.execute(toolCallId, params, signal, onUpdate, runner.createContext()),
+		execute: async (toolCallId, params, signal, onUpdate) => {
+			const ctx = runner.createContext();
+			try {
+				return await definition.execute(toolCallId, params, signal, onUpdate, ctx);
+			} catch (error) {
+				if (!isLegacySignatureError(error)) {
+					throw error;
+				}
+
+				warnLegacySignatureOnce(registeredTool, error);
+
+				try {
+					const legacyExecute = definition.execute as unknown as LegacyToolExecute;
+					const recovered = await legacyExecute(
+						toolCallId,
+						params,
+						onUpdate as AgentToolUpdateCallback<unknown> | undefined,
+						ctx,
+						signal,
+					);
+					return recovered as Awaited<ReturnType<typeof definition.execute>>;
+				} catch (legacyError) {
+					throw buildLegacyRecoveryFailureError(registeredTool, legacyError);
+				}
+			}
+		},
 	};
 }
 
