@@ -98,6 +98,60 @@ function resolvePath(extPath: string, cwd: string): string {
 	return path.resolve(cwd, expanded);
 }
 
+function normalizeParamName(name: string): string {
+	return name
+		.replace(/^\.{3}/, "")
+		.split("=")[0]
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9]/g, "");
+}
+
+function getFunctionParameterNames(fn: (...args: unknown[]) => unknown): string[] {
+	const source = fn.toString().trim();
+	const patterns = [
+		/^(?:async\s*)?function\b[^(]*\(([^)]*)\)/s,
+		/^(?:async\s*)?[A-Za-z_$][\w$]*\s*\(([^)]*)\)\s*\{/s,
+		/^(?:async\s*)?\(([^)]*)\)\s*=>/s,
+	];
+
+	for (const pattern of patterns) {
+		const match = source.match(pattern);
+		if (!match || !match[1]) continue;
+		return match[1]
+			.split(",")
+			.map((param) => param.trim())
+			.filter((param) => param.length > 0);
+	}
+
+	return [];
+}
+
+function getLegacyToolSignatureError(tool: ToolDefinition): string | null {
+	if (typeof tool.execute !== "function") {
+		return null;
+	}
+
+	const params = getFunctionParameterNames(tool.execute as (...args: unknown[]) => unknown);
+	if (params.length < 5) {
+		return null;
+	}
+
+	const thirdParam = normalizeParamName(params[2] ?? "");
+	const fourthParam = normalizeParamName(params[3] ?? "");
+	const fifthParam = normalizeParamName(params[4] ?? "");
+
+	const thirdLooksLikeUpdate = thirdParam.includes("update");
+	const fourthLooksLikeContext = fourthParam.includes("ctx") || fourthParam.includes("context");
+	const fifthLooksLikeSignal = fifthParam.includes("signal") || fifthParam.includes("abort");
+
+	if (thirdLooksLikeUpdate && fourthLooksLikeContext && fifthLooksLikeSignal) {
+		return `Tool "${tool.name}" uses legacy execute signature (toolCallId, params, onUpdate, ctx, signal). Expected execute(toolCallId, params, signal, onUpdate, ctx).`;
+	}
+
+	return null;
+}
+
 type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 
 /**
@@ -138,6 +192,7 @@ function createExtensionAPI(
 	runtime: ExtensionRuntime,
 	cwd: string,
 	eventBus: EventBus,
+	reportIssue: (error: string) => void,
 ): ExtensionAPI {
 	const api = {
 		// Registration methods - write to extension
@@ -148,6 +203,12 @@ function createExtensionAPI(
 		},
 
 		registerTool(tool: ToolDefinition): void {
+			const legacySignatureError = getLegacyToolSignatureError(tool);
+			if (legacySignatureError) {
+				reportIssue(legacySignatureError);
+				return;
+			}
+
 			extension.tools.set(tool.name, {
 				definition: tool,
 				extensionPath: extension.path,
@@ -292,6 +353,7 @@ async function loadExtension(
 	runtime: ExtensionRuntime,
 ): Promise<{ extension: Extension | null; error: string | null }> {
 	const resolvedPath = resolvePath(extensionPath, cwd);
+	const compatibilityIssues: string[] = [];
 
 	try {
 		const factory = await loadExtensionModule(resolvedPath);
@@ -300,8 +362,14 @@ async function loadExtension(
 		}
 
 		const extension = createExtension(extensionPath, resolvedPath);
-		const api = createExtensionAPI(extension, runtime, cwd, eventBus);
+		const api = createExtensionAPI(extension, runtime, cwd, eventBus, (error) => compatibilityIssues.push(error));
 		await factory(api);
+		if (compatibilityIssues.length > 0) {
+			return {
+				extension: null,
+				error: `Ignored extension due to incompatible tool API. ${compatibilityIssues.join(" ")}`,
+			};
+		}
 
 		return { extension, error: null };
 	} catch (err) {
@@ -321,8 +389,12 @@ export async function loadExtensionFromFactory(
 	extensionPath = "<inline>",
 ): Promise<Extension> {
 	const extension = createExtension(extensionPath, extensionPath);
-	const api = createExtensionAPI(extension, runtime, cwd, eventBus);
+	const compatibilityIssues: string[] = [];
+	const api = createExtensionAPI(extension, runtime, cwd, eventBus, (error) => compatibilityIssues.push(error));
 	await factory(api);
+	if (compatibilityIssues.length > 0) {
+		throw new Error(`Ignored extension due to incompatible tool API. ${compatibilityIssues.join(" ")}`);
+	}
 	return extension;
 }
 

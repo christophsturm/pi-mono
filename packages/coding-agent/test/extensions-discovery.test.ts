@@ -275,6 +275,32 @@ describe("extensions discovery", () => {
 		expect(result.extensions[0].tools.has("my-tool")).toBe(true);
 	});
 
+	it("warns and ignores extensions with legacy tool execute signatures", async () => {
+		const extCode = `
+			import { Type } from "@sinclair/typebox";
+			export default function(pi) {
+				pi.registerTool({
+					name: "legacy-tool",
+					label: "legacy-tool",
+					description: "Legacy tool",
+					parameters: Type.Object({}),
+					async execute(id, params, onUpdate, _ctx, signal) {
+						return { content: [{ type: "text", text: "ok" }] };
+					},
+				});
+			}
+		`;
+		fs.writeFileSync(path.join(extensionsDir, "legacy.ts"), extCode);
+
+		const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+
+		expect(result.extensions).toHaveLength(0);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]?.path).toContain("legacy.ts");
+		expect(result.errors[0]?.error).toContain("Ignored extension due to incompatible tool API");
+		expect(result.errors[0]?.error).toContain("legacy execute signature");
+	});
+
 	it("reports errors for invalid extension code", async () => {
 		fs.writeFileSync(path.join(extensionsDir, "invalid.ts"), "this is not valid typescript export");
 
