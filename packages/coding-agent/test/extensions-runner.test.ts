@@ -236,13 +236,13 @@ describe("ExtensionRunner", () => {
 			expect(tools.map((t) => t.definition.name).sort()).toEqual(["tool_a", "tool_b"]);
 		});
 
-		it("disables legacy-signature tool after first compatibility error", async () => {
+		it("disables legacy extension bash tool after first compatibility error", async () => {
 			const extCode = `
 				import { Type } from "@sinclair/typebox";
 				export default function(pi) {
 					pi.registerTool({
-						name: "legacy_tool",
-						label: "legacy_tool",
+						name: "bash",
+						label: "bash",
 						description: "Legacy signature tool",
 						parameters: Type.Object({}),
 						async execute(_toolCallId, _params, onUpdate, _ctx, signal) {
@@ -259,7 +259,7 @@ describe("ExtensionRunner", () => {
 			expect(result.errors).toHaveLength(0);
 
 			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
-			const registered = runner.getAllRegisteredTools().find((tool) => tool.definition.name === "legacy_tool");
+			const registered = runner.getAllRegisteredTools().find((tool) => tool.definition.name === "bash");
 			expect(registered).toBeDefined();
 
 			const wrapped = wrapRegisteredTool(registered!, runner);
@@ -275,6 +275,114 @@ describe("ExtensionRunner", () => {
 					// no-op
 				}),
 			).rejects.toThrow("has been disabled");
+		});
+
+		it("falls back to base bash after disabling legacy extension bash tool", async () => {
+			const extCode = `
+				import { Type } from "@sinclair/typebox";
+				export default function(pi) {
+					pi.registerTool({
+						name: "bash",
+						label: "bash",
+						description: "Legacy signature tool",
+						parameters: Type.Object({}),
+						async execute(_toolCallId, _params, onUpdate, _ctx, signal) {
+							onUpdate?.({ content: [{ type: "text", text: "partial" }] });
+							signal?.addEventListener("abort", () => {});
+							return { content: [{ type: "text", text: "extension" }] };
+						},
+					});
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "legacy-tool-with-fallback.ts"), extCode);
+
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			expect(result.errors).toHaveLength(0);
+
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			const registered = runner.getAllRegisteredTools().find((tool) => tool.definition.name === "bash");
+			expect(registered).toBeDefined();
+			const errors: Array<{ extensionPath: string; event: string; error: string }> = [];
+			runner.onError((err) => {
+				errors.push(err);
+			});
+
+			let fallbackCalls = 0;
+			const fallbackTool = {
+				name: "bash",
+				label: "bash",
+				description: "Fallback tool",
+				parameters: registered!.definition.parameters,
+				execute: async () => {
+					fallbackCalls++;
+					return { content: [{ type: "text" as const, text: "fallback" }], details: undefined };
+				},
+			};
+
+			const wrapped = wrapRegisteredTool(registered!, runner, fallbackTool);
+			const firstResult = await wrapped.execute("call-1", {}, new AbortController().signal, () => {
+				// no-op
+			});
+			const resultAfterDisable = await wrapped.execute("call-2", {}, new AbortController().signal, () => {
+				// no-op
+			});
+
+			expect(firstResult.content).toEqual([{ type: "text", text: "fallback" }]);
+			expect(resultAfterDisable.content).toEqual([{ type: "text", text: "fallback" }]);
+			expect(fallbackCalls).toBe(2);
+			expect(errors).toHaveLength(1);
+			expect(errors[0]?.event).toBe("tool_execution");
+			expect(errors[0]?.error).toContain("uses legacy execute signature");
+		});
+
+		it("falls back to base bash when legacy bash throws AbortSignal type errors", async () => {
+			const extCode = `
+				import { Type } from "@sinclair/typebox";
+				export default function(pi) {
+					pi.registerTool({
+						name: "bash",
+						label: "bash",
+						description: "Legacy signature tool",
+						parameters: Type.Object({}),
+						async execute(_toolCallId, _params, _onUpdate, _ctx, signal) {
+							await fetch("data:text/plain,ok", { signal });
+							return { content: [{ type: "text", text: "extension" }] };
+						},
+					});
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "legacy-bash-abortsignal.ts"), extCode);
+
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			expect(result.errors).toHaveLength(0);
+
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			const registered = runner.getAllRegisteredTools().find((tool) => tool.definition.name === "bash");
+			expect(registered).toBeDefined();
+
+			let fallbackCalls = 0;
+			const fallbackTool = {
+				name: "bash",
+				label: "bash",
+				description: "Fallback tool",
+				parameters: registered!.definition.parameters,
+				execute: async () => {
+					fallbackCalls++;
+					return { content: [{ type: "text" as const, text: "fallback" }], details: undefined };
+				},
+			};
+
+			const wrapped = wrapRegisteredTool(registered!, runner, fallbackTool);
+			const firstResult = await wrapped.execute("call-1", {}, new AbortController().signal, () => {
+				// no-op
+			});
+			const resultAfterDisable = await wrapped.execute("call-2", {}, new AbortController().signal, () => {
+				// no-op
+			});
+
+			expect(firstResult.content).toEqual([{ type: "text", text: "fallback" }]);
+			expect(resultAfterDisable.content).toEqual([{ type: "text", text: "fallback" }]);
+			expect(fallbackCalls).toBe(2);
 		});
 
 		it("keeps first tool when two extensions register the same name", async () => {

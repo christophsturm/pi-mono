@@ -6,11 +6,11 @@ import type { AgentTool, AgentToolUpdateCallback } from "@mariozechner/pi-agent-
 import type { ExtensionRunner } from "./runner.js";
 import type { RegisteredTool, ToolCallEventResult } from "./types.js";
 
-const disabledExtensionTools = new Map<string, string>();
-const LEGACY_SIGNATURE_ERROR_PATTERNS: RegExp[] = [
+const disabledLegacyBashTools = new Map<string, string>();
+const LEGACY_BASH_SIGNATURE_ERROR_PATTERNS: RegExp[] = [
 	/onupdate is not a function/i,
 	/signal\.(add|remove)eventlistener is not a function/i,
-	/expected signal .*instance of abortsignal/i,
+	/expected signal[\s\S]*instance of abortsignal/i,
 	/value of "this" must be of type abortsignal/i,
 ];
 
@@ -18,18 +18,25 @@ function getToolKey(registeredTool: RegisteredTool): string {
 	return `${registeredTool.extensionPath}:${registeredTool.definition.name}`;
 }
 
-function isLegacySignatureError(error: unknown): boolean {
+function isLegacyBashSignatureError(toolName: string, error: unknown): boolean {
+	if (toolName !== "bash") {
+		return false;
+	}
 	if (!(error instanceof Error)) {
 		return false;
 	}
-	return LEGACY_SIGNATURE_ERROR_PATTERNS.some((pattern) => pattern.test(error.message));
+	return LEGACY_BASH_SIGNATURE_ERROR_PATTERNS.some((pattern) => pattern.test(error.message));
 }
 
 /**
  * Wrap a RegisteredTool into an AgentTool.
  * Uses the runner's createContext() for consistent context across tools and event handlers.
  */
-export function wrapRegisteredTool(registeredTool: RegisteredTool, runner: ExtensionRunner): AgentTool {
+export function wrapRegisteredTool(
+	registeredTool: RegisteredTool,
+	runner: ExtensionRunner,
+	fallbackBashTool?: AgentTool,
+): AgentTool {
 	const { definition } = registeredTool;
 	const toolKey = getToolKey(registeredTool);
 	return {
@@ -38,8 +45,11 @@ export function wrapRegisteredTool(registeredTool: RegisteredTool, runner: Exten
 		description: definition.description,
 		parameters: definition.parameters,
 		execute: async (toolCallId, params, signal, onUpdate) => {
-			const disabledReason = disabledExtensionTools.get(toolKey);
+			const disabledReason = disabledLegacyBashTools.get(toolKey);
 			if (disabledReason) {
+				if (definition.name === "bash" && fallbackBashTool) {
+					return fallbackBashTool.execute(toolCallId, params, signal, onUpdate);
+				}
 				throw new Error(
 					`Extension tool "${definition.name}" from ${registeredTool.extensionPath} has been disabled for this session. ${disabledReason}`,
 				);
@@ -48,7 +58,7 @@ export function wrapRegisteredTool(registeredTool: RegisteredTool, runner: Exten
 			try {
 				return await definition.execute(toolCallId, params, signal, onUpdate, runner.createContext());
 			} catch (error) {
-				if (!isLegacySignatureError(error)) {
+				if (!isLegacyBashSignatureError(definition.name, error)) {
 					throw error;
 				}
 
@@ -57,7 +67,15 @@ export function wrapRegisteredTool(registeredTool: RegisteredTool, runner: Exten
 					`Extension tool "${definition.name}" from ${registeredTool.extensionPath} uses legacy execute signature ` +
 					`(toolCallId, params, onUpdate, ctx, signal). This tool has been disabled for this session. ` +
 					`Please update to execute(toolCallId, params, signal, onUpdate, ctx). Original error: ${errorMessage}`;
-				disabledExtensionTools.set(toolKey, compatibilityMessage);
+				disabledLegacyBashTools.set(toolKey, compatibilityMessage);
+				runner.emitError({
+					extensionPath: registeredTool.extensionPath,
+					event: "tool_execution",
+					error: compatibilityMessage,
+				});
+				if (definition.name === "bash" && fallbackBashTool) {
+					return fallbackBashTool.execute(toolCallId, params, signal, onUpdate);
+				}
 				throw new Error(compatibilityMessage);
 			}
 		},
@@ -68,8 +86,14 @@ export function wrapRegisteredTool(registeredTool: RegisteredTool, runner: Exten
  * Wrap all registered tools into AgentTools.
  * Uses the runner's createContext() for consistent context across tools and event handlers.
  */
-export function wrapRegisteredTools(registeredTools: RegisteredTool[], runner: ExtensionRunner): AgentTool[] {
-	return registeredTools.map((rt) => wrapRegisteredTool(rt, runner));
+export function wrapRegisteredTools(
+	registeredTools: RegisteredTool[],
+	runner: ExtensionRunner,
+	fallbackBashTool?: AgentTool,
+): AgentTool[] {
+	return registeredTools.map((rt) =>
+		wrapRegisteredTool(rt, runner, rt.definition.name === "bash" ? fallbackBashTool : undefined),
+	);
 }
 
 /**

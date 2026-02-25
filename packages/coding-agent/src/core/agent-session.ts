@@ -2007,7 +2007,7 @@ export class AgentSession {
 			...this._customTools.map((def) => ({ definition: def, extensionPath: "<sdk>" })),
 		];
 		const wrappedExtensionTools = this._extensionRunner
-			? wrapRegisteredTools(allCustomTools, this._extensionRunner)
+			? wrapRegisteredTools(allCustomTools, this._extensionRunner, this._baseToolRegistry.get("bash"))
 			: [];
 
 		const toolRegistry = new Map(this._baseToolRegistry);
