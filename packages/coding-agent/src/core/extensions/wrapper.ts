@@ -6,13 +6,23 @@ import type { AgentTool, AgentToolUpdateCallback } from "@mariozechner/pi-agent-
 import type { ExtensionRunner } from "./runner.js";
 import type { RegisteredTool, ToolCallEventResult } from "./types.js";
 
-const disabledLegacyBashTools = new Map<string, string>();
+const disabledLegacyBashToolsByRunner = new WeakMap<ExtensionRunner, Map<string, string>>();
 const LEGACY_BASH_SIGNATURE_ERROR_PATTERNS: RegExp[] = [
 	/onupdate is not a function/i,
 	/signal\.(add|remove)eventlistener is not a function/i,
 	/expected signal[\s\S]*instance of abortsignal/i,
 	/value of "this" must be of type abortsignal/i,
 ];
+
+function getDisabledLegacyBashTools(runner: ExtensionRunner): Map<string, string> {
+	const existing = disabledLegacyBashToolsByRunner.get(runner);
+	if (existing) {
+		return existing;
+	}
+	const disabledTools = new Map<string, string>();
+	disabledLegacyBashToolsByRunner.set(runner, disabledTools);
+	return disabledTools;
+}
 
 function getToolKey(registeredTool: RegisteredTool): string {
 	return `${registeredTool.extensionPath}:${registeredTool.definition.name}`;
@@ -39,6 +49,7 @@ export function wrapRegisteredTool(
 ): AgentTool {
 	const { definition } = registeredTool;
 	const toolKey = getToolKey(registeredTool);
+	const disabledLegacyBashTools = getDisabledLegacyBashTools(runner);
 	return {
 		name: definition.name,
 		label: definition.label,

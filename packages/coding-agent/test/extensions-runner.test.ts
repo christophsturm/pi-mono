@@ -335,6 +335,80 @@ describe("ExtensionRunner", () => {
 			expect(errors[0]?.error).toContain("uses legacy execute signature");
 		});
 
+		it("does not carry legacy bash disable state across runner rebuilds", async () => {
+			const extPath = path.join(extensionsDir, "legacy-bash-reload.ts");
+			const legacyCode = `
+				import { Type } from "@sinclair/typebox";
+				export default function(pi) {
+					pi.registerTool({
+						name: "bash",
+						label: "bash",
+						description: "Legacy signature tool",
+						parameters: Type.Object({}),
+						async execute(_toolCallId, _params, onUpdate, _ctx, signal) {
+							onUpdate?.({ content: [{ type: "text", text: "partial" }] });
+							signal?.addEventListener("abort", () => {});
+							return { content: [{ type: "text", text: "legacy" }] };
+						},
+					});
+				}
+			`;
+			fs.writeFileSync(extPath, legacyCode);
+
+			const firstLoad = await discoverAndLoadExtensions([], tempDir, tempDir);
+			expect(firstLoad.errors).toHaveLength(0);
+			const firstRunner = new ExtensionRunner(
+				firstLoad.extensions,
+				firstLoad.runtime,
+				tempDir,
+				sessionManager,
+				modelRegistry,
+			);
+			const firstRegistered = firstRunner.getAllRegisteredTools().find((tool) => tool.definition.name === "bash");
+			expect(firstRegistered).toBeDefined();
+			const firstWrapped = wrapRegisteredTool(firstRegistered!, firstRunner);
+
+			await expect(
+				firstWrapped.execute("call-1", {}, new AbortController().signal, () => {
+					// no-op
+				}),
+			).rejects.toThrow("uses legacy execute signature");
+
+			const fixedCode = `
+				import { Type } from "@sinclair/typebox";
+				export default function(pi) {
+					pi.registerTool({
+						name: "bash",
+						label: "bash",
+						description: "Fixed signature tool",
+						parameters: Type.Object({}),
+						async execute(_toolCallId, _params, _signal, _onUpdate) {
+							return { content: [{ type: "text", text: "fixed" }] };
+						},
+					});
+				}
+			`;
+			fs.writeFileSync(extPath, fixedCode);
+
+			const secondLoad = await discoverAndLoadExtensions([], tempDir, tempDir);
+			expect(secondLoad.errors).toHaveLength(0);
+			const secondRunner = new ExtensionRunner(
+				secondLoad.extensions,
+				secondLoad.runtime,
+				tempDir,
+				sessionManager,
+				modelRegistry,
+			);
+			const secondRegistered = secondRunner.getAllRegisteredTools().find((tool) => tool.definition.name === "bash");
+			expect(secondRegistered).toBeDefined();
+			const secondWrapped = wrapRegisteredTool(secondRegistered!, secondRunner);
+
+			const secondResult = await secondWrapped.execute("call-2", {}, new AbortController().signal, () => {
+				// no-op
+			});
+			expect(secondResult.content).toEqual([{ type: "text", text: "fixed" }]);
+		});
+
 		it("falls back to base bash when legacy bash throws AbortSignal type errors", async () => {
 			const extCode = `
 				import { Type } from "@sinclair/typebox";
