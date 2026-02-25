@@ -6,19 +6,61 @@ import type { AgentTool, AgentToolUpdateCallback } from "@mariozechner/pi-agent-
 import type { ExtensionRunner } from "./runner.js";
 import type { RegisteredTool, ToolCallEventResult } from "./types.js";
 
+const disabledExtensionTools = new Map<string, string>();
+const LEGACY_SIGNATURE_ERROR_PATTERNS: RegExp[] = [
+	/onupdate is not a function/i,
+	/signal\.(add|remove)eventlistener is not a function/i,
+	/expected signal .*instance of abortsignal/i,
+	/value of "this" must be of type abortsignal/i,
+];
+
+function getToolKey(registeredTool: RegisteredTool): string {
+	return `${registeredTool.extensionPath}:${registeredTool.definition.name}`;
+}
+
+function isLegacySignatureError(error: unknown): boolean {
+	if (!(error instanceof Error)) {
+		return false;
+	}
+	return LEGACY_SIGNATURE_ERROR_PATTERNS.some((pattern) => pattern.test(error.message));
+}
+
 /**
  * Wrap a RegisteredTool into an AgentTool.
  * Uses the runner's createContext() for consistent context across tools and event handlers.
  */
 export function wrapRegisteredTool(registeredTool: RegisteredTool, runner: ExtensionRunner): AgentTool {
 	const { definition } = registeredTool;
+	const toolKey = getToolKey(registeredTool);
 	return {
 		name: definition.name,
 		label: definition.label,
 		description: definition.description,
 		parameters: definition.parameters,
-		execute: (toolCallId, params, signal, onUpdate) =>
-			definition.execute(toolCallId, params, signal, onUpdate, runner.createContext()),
+		execute: async (toolCallId, params, signal, onUpdate) => {
+			const disabledReason = disabledExtensionTools.get(toolKey);
+			if (disabledReason) {
+				throw new Error(
+					`Extension tool "${definition.name}" from ${registeredTool.extensionPath} has been disabled for this session. ${disabledReason}`,
+				);
+			}
+
+			try {
+				return await definition.execute(toolCallId, params, signal, onUpdate, runner.createContext());
+			} catch (error) {
+				if (!isLegacySignatureError(error)) {
+					throw error;
+				}
+
+				const errorMessage = error instanceof Error ? error.message : String(error);
+				const compatibilityMessage =
+					`Extension tool "${definition.name}" from ${registeredTool.extensionPath} uses legacy execute signature ` +
+					`(toolCallId, params, onUpdate, ctx, signal). This tool has been disabled for this session. ` +
+					`Please update to execute(toolCallId, params, signal, onUpdate, ctx). Original error: ${errorMessage}`;
+				disabledExtensionTools.set(toolKey, compatibilityMessage);
+				throw new Error(compatibilityMessage);
+			}
+		},
 	};
 }
 

@@ -224,7 +224,7 @@ export function createBashTool(cwd: string, options?: BashToolOptions): AgentToo
 					}
 
 					// Stream partial output to callback (truncated rolling buffer)
-					if (onUpdate) {
+					if (typeof onUpdate === "function") {
 						const fullBuffer = Buffer.concat(chunks);
 						const fullText = fullBuffer.toString("utf-8");
 						const truncation = truncateTail(fullText);

@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { discoverAndLoadExtensions } from "../src/core/extensions/loader.js";
 import { ExtensionRunner } from "../src/core/extensions/runner.js";
+import { wrapRegisteredTool } from "../src/core/extensions/wrapper.js";
 import { DEFAULT_KEYBINDINGS, type KeyId } from "../src/core/keybindings.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { SessionManager } from "../src/core/session-manager.js";
@@ -233,6 +234,47 @@ describe("ExtensionRunner", () => {
 
 			expect(tools.length).toBe(2);
 			expect(tools.map((t) => t.definition.name).sort()).toEqual(["tool_a", "tool_b"]);
+		});
+
+		it("disables legacy-signature tool after first compatibility error", async () => {
+			const extCode = `
+				import { Type } from "@sinclair/typebox";
+				export default function(pi) {
+					pi.registerTool({
+						name: "legacy_tool",
+						label: "legacy_tool",
+						description: "Legacy signature tool",
+						parameters: Type.Object({}),
+						async execute(_toolCallId, _params, onUpdate, _ctx, signal) {
+							onUpdate?.({ content: [{ type: "text", text: "partial" }] });
+							signal?.addEventListener("abort", () => {});
+							return { content: [{ type: "text", text: "ok" }] };
+						},
+					});
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "legacy-tool.ts"), extCode);
+
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			expect(result.errors).toHaveLength(0);
+
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			const registered = runner.getAllRegisteredTools().find((tool) => tool.definition.name === "legacy_tool");
+			expect(registered).toBeDefined();
+
+			const wrapped = wrapRegisteredTool(registered!, runner);
+
+			await expect(
+				wrapped.execute("call-1", {}, new AbortController().signal, () => {
+					// no-op
+				}),
+			).rejects.toThrow("uses legacy execute signature");
+
+			await expect(
+				wrapped.execute("call-2", {}, new AbortController().signal, () => {
+					// no-op
+				}),
+			).rejects.toThrow("has been disabled");
 		});
 
 		it("keeps first tool when two extensions register the same name", async () => {
